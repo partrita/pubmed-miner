@@ -2,6 +2,11 @@
 
 [English](./README.en.md) | [한국어](./README.md)
 
+[![CI](https://github.com/partrita/pubmed-miner/actions/workflows/tests.yml/badge.svg)](https://github.com/partrita/pubmed-miner/actions/workflows/tests.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![License](https://img.shields.io/github/license/partrita/pubmed-miner.svg)](https://github.com/partrita/pubmed-miner/blob/main/LICENSE)
+[![Live demo](https://img.shields.io/badge/live%20demo-visit-2ea44f)](https://partrita.github.io/pubmed-miner/)
+
 `pubmed-miner`는 PubMed에서 필수 연구 논문을 자동으로 발견, 분석, 추천하는 지능형 Python 도구입니다. 고급 논문 수집, 인용 분석, 자동화된 GitHub 통합을 결합하여 연구자들이 해당 분야의 가장 중요한 출판물을 최신 상태로 유지할 수 있도록 도와줍니다.
 
 ## 🚀 주요 기능

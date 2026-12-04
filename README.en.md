@@ -2,6 +2,11 @@
 
 [한국어](./README.md) | [English](./README.en.md)
 
+[![CI](https://github.com/partrita/pubmed-miner/actions/workflows/tests.yml/badge.svg)](https://github.com/partrita/pubmed-miner/actions/workflows/tests.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![License](https://img.shields.io/github/license/partrita/pubmed-miner.svg)](https://github.com/partrita/pubmed-miner/blob/main/LICENSE)
+[![Live demo](https://img.shields.io/badge/live%20demo-visit-2ea44f)](https://partrita.github.io/pubmed-miner/)
+
 `pubmed-miner` searches PubMed for the research topics you care about, scores every paper it finds, and publishes the ones that matter as a browsable MdBook site that it rebuilds and redeploys on its own.
 
 The goal is simple: stop checking PubMed by hand. Configure a topic once, and every day you get a short list of papers that are highly cited, published in serious journals, recent, and actually relevant to your query.
