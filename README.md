@@ -1,5 +1,7 @@
 # PubMed Miner - 필수 논문 추천 도구
 
+[English](./README.en.md) | [한국어](./README.md)
+
 `pubmed-miner`는 PubMed에서 필수 연구 논문을 자동으로 발견, 분석, 추천하는 지능형 Python 도구입니다. 고급 논문 수집, 인용 분석, 자동화된 GitHub 통합을 결합하여 연구자들이 해당 분야의 가장 중요한 출판물을 최신 상태로 유지할 수 있도록 도와줍니다.
 
 ## 🚀 주요 기능
