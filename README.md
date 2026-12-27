@@ -60,7 +60,7 @@
 ## 📦 설치
 
 ### 사전 요구사항
-- Python 3.10 이상
+- Python 3.11 이상
 - Git
 - GitHub 계정 (자동화 기능용)
 
@@ -628,5 +628,5 @@ uv run pytest
 
 연구 커뮤니티를 위해 ❤️로 제작되었습니다
 
-질문, 문제 또는 제안 사항이 있으시면 GitHub에서 [이슈를 열어주세요](https://github.com/partrita/pubmed-miner/issues).
+질문, 문제 또는 제안 사항이 있으시면 [GitHub 저장소](https://github.com/partrita/pubmed-miner)를 참고해 주세요.
 
