@@ -57,7 +57,9 @@ class AutomatedCollectionOrchestrator:
                 email=pubmed_email, rate_limit=3.0
             )
             self.paper_details = PaperDetailsService()
-            self.citation_service = CitationService()
+            self.citation_service = CitationService(
+                crossref_email=pubmed_email,
+            )
             self.impact_factor_service = ImpactFactorService()
             self.scoring_engine = ScoringEngine(self.system_config.scoring_weights)
             self.mdbook_manager = MdBookManager()
@@ -209,7 +211,9 @@ class AutomatedCollectionOrchestrator:
             for paper in papers:
                 try:
                     # Get citation count (safely handle None values)
-                    citations = self.citation_service.get_citation_count(paper.pmid)
+                    citations = self.citation_service.get_citation_count(
+                        paper.pmid, paper.doi
+                    )
                     safe_citations = self._safe_int_value(citations, default=0)
 
                     # Get impact factor (safely handle None values)
