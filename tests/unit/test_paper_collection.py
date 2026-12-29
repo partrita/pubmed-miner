@@ -8,7 +8,10 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
-from src.pubmed_miner.services.paper_collection import PaperCollectionService
+from src.pubmed_miner.services.paper_collection import (
+    UNKNOWN_PUBLICATION_DATE,
+    PaperCollectionService,
+)
 from src.pubmed_miner.utils.error_handler import APIError
 
 
@@ -283,6 +286,7 @@ class TestPaperCollectionService:
         assert "John Doe" in paper.authors
         assert "Jane Smith" in paper.authors
         assert paper.journal == "Nature Medicine"
+        assert paper.publication_date == datetime(2023, 1, 15)
         assert paper.abstract == "This is a test abstract."
         assert paper.doi == "10.1038/test.2023.12345"
 
@@ -489,3 +493,221 @@ class TestPaperCollectionService:
 
         assert len(errors) == 0
         assert len(results) == 5
+
+
+class _EntrezDate(dict):
+    """Mimic Bio.Entrez DictElement: a dict with an ``attributes`` mapping."""
+
+    def __init__(self, data, **attributes):
+        super().__init__(data)
+        self.attributes = attributes
+
+
+class TestPublicationDateParsing:
+    """Tests for PubMed publication date parsing hierarchy."""
+
+    def setup_method(self):
+        self.service = PaperCollectionService(email="test@example.com", rate_limit=10.0)
+
+    @staticmethod
+    def _make_record(article_extra=None, pubmed_data=None):
+        article = {
+            "ArticleTitle": "Test Paper",
+            "AuthorList": [{"LastName": "Doe", "ForeName": "Jane"}],
+            "Journal": {"Title": "Test Journal"},
+        }
+        if article_extra:
+            article.update(article_extra)
+        record = {"MedlineCitation": {"PMID": "12345", "Article": article}}
+        if pubmed_data is not None:
+            record["PubmedData"] = pubmed_data
+        return record
+
+    def test_parse_paper_record_article_date_list(self):
+        record = self._make_record(
+            {"ArticleDate": [{"Year": "2026", "Month": "04", "Day": "29"}]}
+        )
+        paper = self.service._parse_paper_record(record)
+        assert paper is not None
+        assert paper.publication_date == datetime(2026, 4, 29)
+
+    def test_prefers_electronic_article_date_when_multiple(self):
+        record = self._make_record(
+            {
+                "ArticleDate": [
+                    _EntrezDate(
+                        {"Year": "2026", "Month": "05", "Day": "01"},
+                        DateType="Print",
+                    ),
+                    _EntrezDate(
+                        {"Year": "2026", "Month": "04", "Day": "29"},
+                        DateType="Electronic",
+                    ),
+                ]
+            }
+        )
+        paper = self.service._parse_paper_record(record)
+        assert paper is not None
+        assert paper.publication_date == datetime(2026, 4, 29)
+
+    def test_falls_back_to_pub_date_with_text_month(self):
+        record = self._make_record(
+            {
+                "Journal": {
+                    "Title": "Nature",
+                    "JournalIssue": {"PubDate": {"Year": "2026", "Month": "Apr"}},
+                }
+            }
+        )
+        paper = self.service._parse_paper_record(record)
+        assert paper is not None
+        assert paper.publication_date == datetime(2026, 4, 1)
+
+    def test_pub_date_numeric_month_and_day(self):
+        record = self._make_record(
+            {
+                "Journal": {
+                    "Title": "Nature",
+                    "JournalIssue": {
+                        "PubDate": {
+                            "Year": "2026",
+                            "Month": "04",
+                            "Day": "09",
+                        }
+                    },
+                }
+            }
+        )
+        paper = self.service._parse_paper_record(record)
+        assert paper is not None
+        assert paper.publication_date == datetime(2026, 4, 9)
+
+    def test_pub_date_month_full_name(self):
+        record = self._make_record(
+            {
+                "Journal": {
+                    "Title": "Nature",
+                    "JournalIssue": {"PubDate": {"Year": "2026", "Month": "September"}},
+                }
+            }
+        )
+        paper = self.service._parse_paper_record(record)
+        assert paper is not None
+        assert paper.publication_date == datetime(2026, 9, 1)
+
+    def test_pub_date_year_only_defaults_to_january_first(self):
+        record = self._make_record(
+            {
+                "Journal": {
+                    "Title": "Nature",
+                    "JournalIssue": {"PubDate": {"Year": "2025"}},
+                }
+            }
+        )
+        paper = self.service._parse_paper_record(record)
+        assert paper is not None
+        assert paper.publication_date == datetime(2025, 1, 1)
+
+    def test_pub_date_season(self):
+        for season, expected_month in (
+            ("Winter", 1),
+            ("Spring", 4),
+            ("Summer", 7),
+            ("Fall", 10),
+        ):
+            record = self._make_record(
+                {
+                    "Journal": {
+                        "Title": "Nature",
+                        "JournalIssue": {"PubDate": {"Year": "2026", "Season": season}},
+                    }
+                }
+            )
+            paper = self.service._parse_paper_record(record)
+            assert paper is not None
+            assert paper.publication_date == datetime(2026, expected_month, 1)
+
+    def test_pub_date_medline_date_month_range(self):
+        record = self._make_record(
+            {
+                "Journal": {
+                    "Title": "Nature",
+                    "JournalIssue": {"PubDate": {"MedlineDate": "2026 Jan-Feb"}},
+                }
+            }
+        )
+        paper = self.service._parse_paper_record(record)
+        assert paper is not None
+        assert paper.publication_date == datetime(2026, 1, 1)
+
+    def test_pub_date_medline_date_with_day(self):
+        record = self._make_record(
+            {
+                "Journal": {
+                    "Title": "Nature",
+                    "JournalIssue": {"PubDate": {"MedlineDate": "2026 Mar 15"}},
+                }
+            }
+        )
+        paper = self.service._parse_paper_record(record)
+        assert paper is not None
+        assert paper.publication_date == datetime(2026, 3, 15)
+
+    def test_pub_date_invalid_day_is_clamped(self):
+        record = self._make_record(
+            {
+                "Journal": {
+                    "Title": "Nature",
+                    "JournalIssue": {
+                        "PubDate": {
+                            "Year": "2026",
+                            "Month": "Feb",
+                            "Day": "30",
+                        }
+                    },
+                }
+            }
+        )
+        paper = self.service._parse_paper_record(record)
+        assert paper is not None
+        assert paper.publication_date == datetime(2026, 2, 1)
+
+    def test_history_fallback_prefers_pubmed_status(self):
+        record = self._make_record(
+            pubmed_data={
+                "History": [
+                    _EntrezDate(
+                        {"Year": "2024", "Month": "09", "Day": "16"},
+                        PubStatus="received",
+                    ),
+                    _EntrezDate(
+                        {"Year": "2026", "Month": "04", "Day": "30"},
+                        PubStatus="medline",
+                    ),
+                    _EntrezDate(
+                        {"Year": "2026", "Month": "04", "Day": "29"},
+                        PubStatus="pubmed",
+                    ),
+                ]
+            }
+        )
+        paper = self.service._parse_paper_record(record)
+        assert paper is not None
+        assert paper.publication_date == datetime(2026, 4, 29)
+
+    def test_missing_dates_use_sentinel_not_2000(self):
+        record = self._make_record()
+        paper = self.service._parse_paper_record(record)
+        assert paper is not None
+        assert paper.publication_date == UNKNOWN_PUBLICATION_DATE
+        assert paper.publication_date.year != 2000
+
+    def test_parse_date_iso_string(self):
+        assert self.service._parse_date("2026-04-29") == datetime(2026, 4, 29)
+
+    def test_parse_date_medline_xml_string(self):
+        date_xml = "<PubDate><MedlineDate>2026 Jan-Feb</MedlineDate></PubDate>"
+        assert self.service._parse_date(date_xml) == datetime(2026, 1, 1)
+
+    def test_parse_date_invalid_string_uses_sentinel(self):
+        assert self.service._parse_date("not a date") == UNKNOWN_PUBLICATION_DATE

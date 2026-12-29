@@ -3,7 +3,9 @@ Paper collection service for PubMed data retrieval.
 """
 
 import logging
+import re
 import time
+from datetime import date as date_type
 from datetime import datetime
 from typing import Any, cast
 
@@ -13,6 +15,60 @@ from ..models import Paper
 from ..utils.error_handler import APIError
 
 logger = logging.getLogger(__name__)
+
+# Sentinel used only when a PubMed record contains no usable date at all.
+# A real publication date is never silently pinned to 2000-01-01.
+UNKNOWN_PUBLICATION_DATE = datetime(1900, 1, 1)
+
+_MONTH_NAME_TO_NUMBER: dict[str, int] = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+
+_SEASON_TO_MONTH: dict[str, int] = {
+    "winter": 1,
+    "spring": 4,
+    "summer": 7,
+    "fall": 10,
+    "autumn": 10,
+}
+
+_MONTH_TOKEN_PATTERN = re.compile(
+    r"\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|"
+    r"august|aug|september|sept|sep|october|oct|november|nov|december|dec|"
+    r"winter|spring|summer|autumn|fall)\b",
+    re.IGNORECASE,
+)
+
+_HISTORY_STATUS_PRIORITY: dict[str, int] = {
+    "pubmed": 0,
+    "epublish": 1,
+    "ppublish": 2,
+    "medline": 3,
+    "entrez": 4,
+}
 
 
 class PaperCollectionService:
@@ -210,7 +266,7 @@ class PaperCollectionService:
 
             journal = article.get("Journal", {}).get("Title", "Unknown Journal")
 
-            pub_date = self._parse_date(article.get("ArticleDate", {}))
+            pub_date = self._extract_publication_date(article, record)
 
             abstract = self._extract_abstract(record)
 
@@ -395,63 +451,286 @@ class PaperCollectionService:
 
         return str(author_data)
 
-    def _parse_date(self, date_dict: Any) -> datetime:
-        """Parse publication date from XML.
+    def _extract_publication_date(
+        self, article: Any, record: dict | None = None
+    ) -> datetime:
+        """Extract the publication date using PubMed's date hierarchy.
 
-        Args:
-            date_dict: Date dictionary from PubMed record (dict, XML string, or XML element)
+        Sources are checked in this order:
+        1. ``Article.ArticleDate`` (electronic/print publication date; a list in
+           ``Entrez.read`` output, occasionally a single mapping).
+        2. ``Article.Journal.JournalIssue.PubDate`` (Year/Month/Day/Season/
+           MedlineDate; Month is often a three-letter name such as ``Apr``).
+        3. ``PubmedData.History`` entries (``pubmed``, ``epublish``, ...).
 
         Returns:
-            datetime object (defaults to epoch if parsing fails)
+            Parsed datetime, or ``UNKNOWN_PUBLICATION_DATE`` when no source has a
+            usable date.
         """
-        # Handle XML string
-        if isinstance(date_dict, str):
-            try:
-                from xml.etree import ElementTree as ET
+        if isinstance(article, dict):
+            article_date = self._first_parsed_date(article.get("ArticleDate"))
+            if article_date is not None:
+                return article_date
 
-                root = ET.fromstring(date_dict)
-                year_text = root.findtext("Year", "2000")
-                month_text = root.findtext("Month", "1")
-                day_text = root.findtext("Day", "1")
-                year = int(year_text) if year_text else 2000
-                month = int(month_text) if month_text else 1
-                day = int(day_text) if day_text else 1
-                return datetime(year, month, day)
-            except Exception:
-                logger.debug("Failed to parse date as XML, trying ISO format")
-            # Fallback for ISO format string
+            journal = article.get("Journal") or {}
+            journal_issue = (
+                journal.get("JournalIssue") if isinstance(journal, dict) else None
+            )
+            pub_date = (
+                journal_issue.get("PubDate")
+                if isinstance(journal_issue, dict)
+                else None
+            )
+            parsed_pub_date = self._parse_date_parts(pub_date)
+            if parsed_pub_date is not None:
+                return parsed_pub_date
+
+        if isinstance(record, dict):
+            pubmed_data = record.get("PubmedData") or {}
+            if isinstance(pubmed_data, dict):
+                history = pubmed_data.get("History")
+                if history:
+                    entries = (
+                        list(history)
+                        if isinstance(history, (list, tuple))
+                        else [history]
+                    )
+                    entries.sort(key=self._history_status_rank)
+                    for entry in entries:
+                        parsed_history = self._parse_date_parts(entry)
+                        if parsed_history is not None:
+                            return parsed_history
+
+        logger.warning(
+            "No usable publication date in PubMed record; "
+            f"using fallback {UNKNOWN_PUBLICATION_DATE.date().isoformat()}"
+        )
+        return UNKNOWN_PUBLICATION_DATE
+
+    @staticmethod
+    def _history_status_rank(entry: Any) -> int:
+        """Rank PubmedData.History entries by publication relevance."""
+        status = ""
+        attributes = getattr(entry, "attributes", None)
+        if isinstance(attributes, dict):
+            status = str(attributes.get("PubStatus", ""))
+        elif isinstance(entry, dict):
+            status = str(entry.get("PubStatus", ""))
+        return _HISTORY_STATUS_PRIORITY.get(status.lower(), 99)
+
+    def _first_parsed_date(self, date_value: Any) -> datetime | None:
+        """Parse the first valid date from a single value or a list of dates."""
+        if not date_value:
+            return None
+        items = (
+            list(date_value) if isinstance(date_value, (list, tuple)) else [date_value]
+        )
+        # Prefer Electronic ArticleDate entries when several are present.
+        items.sort(key=lambda item: 0 if self._is_electronic_date(item) else 1)
+        for item in items:
+            parsed = self._parse_date_parts(item)
+            if parsed is not None:
+                return parsed
+        return None
+
+    @staticmethod
+    def _is_electronic_date(item: Any) -> bool:
+        """Return True when an ArticleDate entry is marked Electronic."""
+        attributes = getattr(item, "attributes", None)
+        if attributes is None and isinstance(item, dict):
+            attributes = item.get("attributes")
+        if not isinstance(attributes, dict):
+            return False
+        return str(attributes.get("DateType", "")).lower() == "electronic"
+
+    def _parse_date_parts(self, date_value: Any) -> datetime | None:
+        """Parse a date mapping/XML value into a datetime, or None."""
+        if date_value is None:
+            return None
+        if isinstance(date_value, datetime):
+            return date_value
+        if isinstance(date_value, date_type):
+            return datetime(date_value.year, date_value.month, date_value.day)
+        if isinstance(date_value, (list, tuple)):
+            for item in date_value:
+                parsed = self._parse_date_parts(item)
+                if parsed is not None:
+                    return parsed
+            return None
+
+        # XML element (ElementTree / Biopython)
+        findtext = getattr(date_value, "findtext", None)
+        if callable(findtext):
+            parts = {
+                "Year": date_value.findtext("Year"),
+                "Month": date_value.findtext("Month"),
+                "Day": date_value.findtext("Day"),
+                "Season": date_value.findtext("Season"),
+                "MedlineDate": date_value.findtext("MedlineDate"),
+            }
+            return self._date_from_mapping(parts)
+
+        if isinstance(date_value, str):
+            text = date_value.strip()
+            if not text:
+                return None
+            if text.startswith("<"):
+                try:
+                    from xml.etree import ElementTree as ET
+
+                    root = ET.fromstring(text)
+                except Exception:
+                    logger.debug("Failed to parse date as XML")
+                else:
+                    parts = {
+                        "Year": root.findtext("Year"),
+                        "Month": root.findtext("Month"),
+                        "Day": root.findtext("Day"),
+                        "Season": root.findtext("Season"),
+                        "MedlineDate": root.findtext("MedlineDate"),
+                    }
+                    return self._date_from_mapping(parts)
             try:
-                return datetime.fromisoformat(date_dict)
+                parsed_iso = datetime.fromisoformat(text)
+                return parsed_iso.replace(tzinfo=None)
             except (ValueError, TypeError):
-                return datetime(2000, 1, 1)
+                return self._parse_medline_date(text)
 
-        # Handle XML element
-        if hasattr(date_dict, "findtext") and callable(
-            getattr(date_dict, "findtext", None)
-        ):
+        if isinstance(date_value, dict) or hasattr(date_value, "get"):
+            parts = {
+                "Year": date_value.get("Year"),
+                "Month": date_value.get("Month"),
+                "Day": date_value.get("Day"),
+                "Season": date_value.get("Season"),
+                "MedlineDate": date_value.get("MedlineDate"),
+            }
+            return self._date_from_mapping(parts)
+
+        return None
+
+    def _date_from_mapping(self, parts: dict[str, Any]) -> datetime | None:
+        """Build a datetime from PubMed date fields (Year/Month/Day/Season/MedlineDate)."""
+        year = self._parse_year(parts.get("Year"))
+        medline_date = parts.get("MedlineDate")
+
+        if year is None:
+            return self._parse_medline_date(medline_date)
+
+        month = self._parse_month(parts.get("Month"))
+        day = self._parse_day(parts.get("Day"))
+
+        if month is None or day is None:
+            medline_parsed = self._parse_medline_date(medline_date)
+            if medline_parsed is not None:
+                if month is None:
+                    month = medline_parsed.month
+                if day is None and medline_parsed.day != 1:
+                    day = medline_parsed.day
+
+        if month is None:
+            month = self._parse_month(parts.get("Season"))
+        if month is None:
+            month = 1
+        if day is None:
+            day = 1
+
+        return self._build_datetime(year, month, day)
+
+    @staticmethod
+    def _build_datetime(year: int, month: int, day: int) -> datetime | None:
+        """Construct a datetime, clamping impossible day/month values safely."""
+        for candidate_month, candidate_day in ((month, day), (month, 1), (1, 1)):
             try:
-                year_text = date_dict.findtext("Year", "2000")
-                month_text = date_dict.findtext("Month", "1")
-                day_text = date_dict.findtext("Day", "1")
-                year = int(year_text) if year_text else 2000
-                month = int(month_text) if month_text else 1
-                day = int(day_text) if day_text else 1
-                return datetime(year, month, day)
-            except (ValueError, TypeError):
-                return datetime(2000, 1, 1)
+                return datetime(year, candidate_month, candidate_day)
+            except ValueError:
+                continue
+        return None
 
-        # Handle datetime
-        if isinstance(date_dict, datetime):
-            return date_dict
+    @staticmethod
+    def _parse_year(value: Any) -> int | None:
+        """Extract a four-digit year from a value."""
+        if value is None:
+            return None
+        match = re.search(r"(\d{4})", str(value))
+        if not match:
+            return None
+        year = int(match.group(1))
+        if 1000 <= year <= 2999:
+            return year
+        return None
 
-        # Handle dict
-        try:
-            year = int(date_dict.get("Year", "2000"))
-            month = int(date_dict.get("Month", "1"))
-            day = int(date_dict.get("Day", "1"))
-            return datetime(year, month, day)
-        except (ValueError, KeyError, TypeError, AttributeError):
-            return datetime(2000, 1, 1)
+    @staticmethod
+    def _parse_month(value: Any) -> int | None:
+        """Parse a numeric month, month name/abbreviation, or season."""
+        if value is None:
+            return None
+        text = str(value).strip().lower()
+        if not text:
+            return None
+        if text.isdigit():
+            month = int(text)
+            return month if 1 <= month <= 12 else None
+        token_match = re.search(r"[a-z]+", text)
+        if not token_match:
+            return None
+        token = token_match.group(0)
+        if token in _MONTH_NAME_TO_NUMBER:
+            return _MONTH_NAME_TO_NUMBER[token]
+        return _SEASON_TO_MONTH.get(token)
+
+    @staticmethod
+    def _parse_day(value: Any) -> int | None:
+        """Parse a day of month from a numeric or ranged value."""
+        if value is None:
+            return None
+        match = re.search(r"\d{1,2}", str(value))
+        if not match:
+            return None
+        day = int(match.group(0))
+        return day if 1 <= day <= 31 else None
+
+    def _parse_medline_date(self, value: Any) -> datetime | None:
+        """Parse free-form MedlineDate values such as ``2026 Jan-Feb``."""
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        year = self._parse_year(text)
+        if year is None:
+            return None
+        year_match = re.search(r"(?:1[0-9]{3}|2[0-9]{3})", text)
+        remainder = text[year_match.end() :] if year_match else text
+
+        month: int | None = None
+        day: int | None = None
+        month_match = _MONTH_TOKEN_PATTERN.search(remainder)
+        if month_match:
+            token = month_match.group(1).lower()
+            month = _MONTH_NAME_TO_NUMBER.get(token) or _SEASON_TO_MONTH.get(token)
+            day_match = re.search(r"\b(\d{1,2})\b", remainder[month_match.end() :])
+            if day_match:
+                day = self._parse_day(day_match.group(1))
+        return self._build_datetime(year, month or 1, day or 1)
+
+    def _parse_date(self, date_dict: Any) -> datetime:
+        """Parse publication date from XML/dict/string.
+
+        Args:
+            date_dict: Date dictionary, list of dates, XML string, or XML element
+                from a PubMed record.
+
+        Returns:
+            datetime object, or ``UNKNOWN_PUBLICATION_DATE`` if nothing is parseable
+        """
+        parsed = self._parse_date_parts(date_dict)
+        if parsed is not None:
+            return parsed
+        logger.warning(
+            "Could not parse publication date; "
+            f"using fallback {UNKNOWN_PUBLICATION_DATE.date().isoformat()}"
+        )
+        return UNKNOWN_PUBLICATION_DATE
 
     def _parse_date_from_xml(self, date_dict: Any) -> datetime:
         """Parse publication date from XML string or element.
