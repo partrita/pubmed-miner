@@ -187,7 +187,7 @@ class TestEndToEndWorkflow:
                         mock_citation_instance = Mock()
                         mock_citation_service.return_value = mock_citation_instance
                         mock_citation_instance.get_citation_count.side_effect = (
-                            lambda pmid: hash(pmid) % 200
+                            lambda pmid, doi=None: hash(pmid) % 200
                         )
 
                         # Set up mock impact factor service
@@ -222,6 +222,14 @@ class TestEndToEndWorkflow:
                             "disabled topic" in query for query in search_queries
                         )
 
+                        # Verify that each citation lookup gets the paper DOI
+                        citation_calls = (
+                            mock_citation_instance.get_citation_count.call_args_list
+                        )
+                        assert citation_calls
+                        for call in citation_calls:
+                            assert call[0][1] is not None
+
     def test_workflow_with_partial_failures(self):
         """Test workflow resilience with partial failures."""
         with patch("automated_collection.PaperCollectionService") as mock_paper_service:
@@ -254,7 +262,7 @@ class TestEndToEndWorkflow:
                         mock_citation_instance = Mock()
                         mock_citation_service.return_value = mock_citation_instance
 
-                        def mock_citation_with_failure(pmid):
+                        def mock_citation_with_failure(pmid, doi=None):
                             if "1" in pmid:
                                 raise SimulatedAPIFailure("Citation API error")
                             return 100

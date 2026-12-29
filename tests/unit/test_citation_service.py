@@ -4,6 +4,7 @@ Unit tests for CitationService.
 
 from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
+from urllib.parse import urlparse
 
 import pytest
 import requests
@@ -387,3 +388,154 @@ class TestCitationService:
 
         assert self.service.cache_manager.cache_expiry_days == 14
         assert self.service.cache_manager.max_cache_size == 10000
+
+    @staticmethod
+    def _make_response(status_code=200, json_data=None, headers=None):
+        """Create a mock requests response."""
+        response = Mock()
+        response.status_code = status_code
+        response.headers = headers or {}
+        response.json.return_value = json_data if json_data is not None else {}
+        if status_code >= 400:
+            response.raise_for_status.side_effect = requests.exceptions.HTTPError(
+                f"{status_code} Error", response=response
+            )
+        else:
+            response.raise_for_status.return_value = None
+        return response
+
+    @patch("src.pubmed_miner.services.citation_service.requests.get")
+    def test_get_citation_count_uses_doi_for_crossref(self, mock_get):
+        """A DOI must route the lookup to Crossref only."""
+        mock_get.return_value = self._make_response(
+            200, {"message": {"is-referenced-by-count": 97}}
+        )
+
+        count = self.service.get_citation_count(
+            "42056544", doi="10.1038/s41586-026-10328-7"
+        )
+
+        assert count == 97
+        assert mock_get.call_count == 1
+        parsed = urlparse(mock_get.call_args[0][0])
+        assert parsed.netloc == "api.crossref.org"
+        assert parsed.path.startswith("/works/10.1038/")
+
+    @patch("src.pubmed_miner.services.citation_service.requests.get")
+    def test_get_citation_count_without_doi_uses_pmid_identifier(self, mock_get):
+        """Without a DOI the lookup falls back to Semantic Scholar by PMID."""
+        mock_get.return_value = self._make_response(200, {"citationCount": 12})
+
+        count = self.service.get_citation_count("12345")
+
+        assert count == 12
+        assert mock_get.call_count == 1
+        parsed = urlparse(mock_get.call_args[0][0])
+        assert parsed.netloc == "api.semanticscholar.org"
+        assert "pubmed:12345" in parsed.path
+        assert mock_get.call_args.kwargs["timeout"] == self.service.request_timeout
+
+    @patch("src.pubmed_miner.services.citation_service.requests.get")
+    def test_get_citation_count_invalid_doi_skips_crossref(self, mock_get):
+        """An invalid DOI must not go to Crossref or to the DOI identifier."""
+        mock_get.return_value = self._make_response(200, {"citationCount": 5})
+
+        count = self.service.get_citation_count("12345", doi="not-a-doi")
+
+        assert count == 5
+        assert mock_get.call_count == 1
+        parsed = urlparse(mock_get.call_args[0][0])
+        assert parsed.netloc == "api.semanticscholar.org"
+        assert "pubmed:12345" in parsed.path
+
+    @patch("src.pubmed_miner.services.citation_service.requests.get")
+    def test_get_citation_count_normalizes_doi_url(self, mock_get):
+        """A DOI URL form must become a plain DOI."""
+        mock_get.return_value = self._make_response(
+            200, {"message": {"is-referenced-by-count": 8}}
+        )
+
+        count = self.service.get_citation_count(
+            "12345", doi=" https://doi.org/10.1038/test "
+        )
+
+        assert count == 8
+        parsed = urlparse(mock_get.call_args[0][0])
+        assert parsed.netloc == "api.crossref.org"
+        assert parsed.path == "/works/10.1038/test"
+
+    @patch("src.pubmed_miner.services.citation_service.requests.get")
+    def test_crossref_request_uses_mailto_and_timeout(self, mock_get):
+        """Crossref requests must use the polite pool and a timeout."""
+        service = CitationService(crossref_email="cite@example.com")
+        mock_get.return_value = self._make_response(
+            200, {"message": {"is-referenced-by-count": 3}}
+        )
+
+        count = service.get_citation_count("12345", doi="10.1038/test")
+
+        assert count == 3
+        kwargs = mock_get.call_args.kwargs
+        assert kwargs["params"] == {"mailto": "cite@example.com"}
+        assert kwargs["timeout"] == service.request_timeout
+        assert "cite@example.com" in kwargs["headers"]["User-Agent"]
+
+    @patch("src.pubmed_miner.services.citation_service.requests.get")
+    @patch("time.sleep")
+    def test_crossref_consecutive_429_falls_back_to_semantic_scholar(
+        self, mock_sleep, mock_get
+    ):
+        """Two Crossref 429 replies must fall back to Semantic Scholar."""
+        crossref_429 = self._make_response(429, headers={"Retry-After": "1"})
+        semantic_ok = self._make_response(200, {"citationCount": 42})
+        mock_get.side_effect = [crossref_429, crossref_429, semantic_ok]
+
+        count = self.service.get_citation_count("12345", doi="10.1038/test")
+
+        assert count == 42
+        assert mock_get.call_count == 3
+        assert mock_sleep.call_count == 1
+        assert mock_sleep.call_args[0][0] == 1.0
+
+    @patch("src.pubmed_miner.services.citation_service.requests.get")
+    @patch("time.sleep")
+    def test_provider_cooldown_skips_next_request(self, mock_sleep, mock_get):
+        """After consecutive 429 replies, the next paper skips the provider."""
+        mock_get.return_value = self._make_response(429, headers={"Retry-After": "1"})
+
+        first = self.service.get_citation_count("11111")
+        calls_after_first = mock_get.call_count
+        second = self.service.get_citation_count("22222")
+
+        assert first == 0
+        assert second == 0
+        assert calls_after_first == 2
+        assert mock_get.call_count == calls_after_first
+        assert mock_sleep.call_count == 1
+
+    @patch("src.pubmed_miner.services.citation_service.requests.get")
+    def test_crossref_rate_limiter_waits_between_requests(self, mock_get):
+        """The Crossref rate limiter must wait when its burst is empty."""
+        service = CitationService(crossref_rate_limit=1.0)
+        mock_get.return_value = self._make_response(
+            200, {"message": {"is-referenced-by-count": 1}}
+        )
+
+        with patch("time.sleep") as mock_sleep:
+            service.get_citation_count("11111", doi="10.1038/one")
+            service.get_citation_count("22222", doi="10.1038/two")
+
+        mock_sleep.assert_called_once()
+        assert mock_sleep.call_args[0][0] > 0
+
+    def test_batch_get_citation_counts_passes_dois(self):
+        """Batch lookups must forward DOIs to the citation service."""
+        with patch.object(
+            self.service, "get_citation_count", return_value=7
+        ) as mock_get:
+            counts = self.service.batch_get_citation_counts(
+                ["12345"], dois={"12345": "10.1038/test"}
+            )
+
+        mock_get.assert_called_once_with("12345", "10.1038/test")
+        assert counts == {"12345": 7}
